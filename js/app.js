@@ -362,10 +362,10 @@ function renderWorkTab(plan) {
   } else {
     for (const c of cycles) {
       html += `
-        <div class="card">
+      <div class="card" style="${c.isUrgent ? 'border:1.5px solid #f97316;background:#fffaf5;' : ''}">
           <div class="card-header">
             <h2 class="card-title">${c.label}</h2>
-            <span class="badge badge-blue">${c.totalQty.toLocaleString()}개 · ${formatM(c.totalFabricM)} M (${getBoxStr(c.totalFabricM)})</span>
+            <span class="badge ${c.isUrgent ? 'badge-orange' : 'badge-blue'}">${c.totalQty.toLocaleString()}개 · ${formatM(c.totalFabricM)} M (${getBoxStr(c.totalFabricM)})</span>
           </div>
           <div>
             ${c.tasks

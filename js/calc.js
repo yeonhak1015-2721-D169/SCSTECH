@@ -20,7 +20,8 @@ export function calcBoxes(meters, metersPerBox = 310) {
 
 /**
  * 전체 품목에 대해 현재고, 출하예정, 목표재고를 바탕으로
- * 필요 생산 수량 및 1~N차 사이클 작업 목록 계산
+ * 1순위: 발주서 출하 부족분 (재고 < 출하예정) -> 최우선 출하 사이클
+ * 2순위: 출하 후 남는 재고 기준 목표재고 보충 -> 1차, 2차... 사이클 (긴 규격 우선)
  */
 export function computePlan(state) {
   const margin = Number(state.settings?.fabricMarginMm ?? 10);
@@ -44,8 +45,11 @@ export function computePlan(state) {
   let totalNeedProd = 0;
   let totalFabricM = 0;
 
-  // 사이클 버킷: cycleIndex -> array of tasks
-  // 기존 재고를 1차 사이클부터 채운 것으로 인정하고, 미완료된 수량만 사이클에 배정
+  // 최우선 출하 부족분 버킷 (단위별 분할)
+  const urgentMainTasks = [];
+  const urgentRemTasks = [];
+
+  // 재고 보충 사이클 버킷
   const cycleBuckets = new Map();
 
   for (const item of items) {
@@ -60,6 +64,9 @@ export function computePlan(state) {
     const needProd = Math.max(0, totalRequired - cur);
     const fabricM = calcFabricMeters(spec, needProd, margin);
 
+    // 출하 부족분 = max(0, 출하예정 - 현재고)
+    const urgentNeed = Math.max(0, ship - cur);
+
     totalCurrent += cur;
     totalTarget += target;
     totalShip += ship;
@@ -72,17 +79,38 @@ export function computePlan(state) {
       targetStock: target,
       cycleUnit: unit,
       shipQty: ship,
+      urgentNeed,
       needProd,
       fabricM,
       shipReady: cur >= ship,
     });
 
-    if (needProd > 0) {
-      // 기존 재고가 몇 번째 사이클까지 채웠는지 계산
-      // 예: unit=1000, cur=1000 -> 1차 완료, 2차부터 시작
-      // 예: unit=500, cur=500 -> 1차 완료, 2차부터 시작
-      let remainingNeed = needProd;
-      let virtualFilled = cur;
+    // 1순위: 최우선 출하 부족분 배정 (사이클 단위로 1차/잔량 분리)
+    if (urgentNeed > 0) {
+      let remUrgent = urgentNeed;
+      let chunkIdx = 0;
+      while (remUrgent > 0) {
+        const chunk = Math.min(remUrgent, unit);
+        const task = {
+          spec,
+          qty: chunk,
+          fabricM: calcFabricMeters(spec, chunk, margin),
+          isUrgent: true,
+        };
+        if (chunkIdx === 0) urgentMainTasks.push(task);
+        else urgentRemTasks.push(task);
+        remUrgent -= chunk;
+        chunkIdx++;
+      }
+    }
+
+    // 2순위: 출하 물량 확보(출하 차감) 후 남은 재고를 기준으로 목표재고까지 사이클 배정
+    const stockAfterShip = Math.max(0, cur - ship);
+    const stockNeed = Math.max(0, target - stockAfterShip);
+
+    if (stockNeed > 0) {
+      let remainingNeed = stockNeed;
+      let virtualFilled = stockAfterShip;
       let cycleNo = 1;
 
       while (remainingNeed > 0) {
@@ -101,40 +129,59 @@ export function computePlan(state) {
             spec,
             qty: qtyForThisCycle,
             fabricM: calcFabricMeters(spec, qtyForThisCycle, margin),
-            isShipReplenish: cycleNo * unit > target,
+            isUrgent: false,
           });
           remainingNeed -= qtyForThisCycle;
           virtualFilled += qtyForThisCycle;
         }
         cycleNo++;
-        if (cycleNo > 50) break; // safety guard
+        if (cycleNo > 50) break;
       }
     }
   }
 
-  const cycles = [...cycleBuckets.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([cycleNo, tasks]) => {
-      const qtySum = tasks.reduce((s, t) => s + t.qty, 0);
-      const mSum = Math.round(tasks.reduce((s, t) => s + t.fabricM, 0) * 100) / 100;
-      const allShip = tasks.every((t) => t.isShipReplenish);
-      const someShip = tasks.some((t) => t.isShipReplenish);
-      let label = `${cycleNo}차 사이클`;
-      if (allShip && cycleNo >= 3) {
-        label = cycleNo === 3 ? '3차 사이클 · 출하 보충' : `${cycleNo}차 사이클 · 출하 잔량`;
-      } else if (someShip) {
-        label = `${cycleNo}차 사이클`;
-      }
-      return {
-        cycleNo,
-        label,
-        tasks,
-        totalQty: qtySum,
-        totalFabricM: mSum,
-      };
-    });
+  const cycles = [];
 
-  // 진행률 계산: (총 필요 수량 중 현재고 비율, 단 출하+목표 기준)
+  if (urgentMainTasks.length) {
+    const qtySum = urgentMainTasks.reduce((s, t) => s + t.qty, 0);
+    const mSum = Math.round(urgentMainTasks.reduce((s, t) => s + t.fabricM, 0) * 100) / 100;
+    cycles.push({
+      cycleNo: 0,
+      isUrgent: true,
+      label: '🔥 최우선 · 출하 부족분 (1차)',
+      tasks: urgentMainTasks,
+      totalQty: qtySum,
+      totalFabricM: mSum,
+    });
+  }
+
+  if (urgentRemTasks.length) {
+    const qtySum = urgentRemTasks.reduce((s, t) => s + t.qty, 0);
+    const mSum = Math.round(urgentRemTasks.reduce((s, t) => s + t.fabricM, 0) * 100) / 100;
+    cycles.push({
+      cycleNo: 0.5,
+      isUrgent: true,
+      label: '🔥 최우선 · 출하 부족분 (잔량)',
+      tasks: urgentRemTasks,
+      totalQty: qtySum,
+      totalFabricM: mSum,
+    });
+  }
+
+  for (const [cycleNo, tasks] of [...cycleBuckets.entries()].sort((a, b) => a[0] - b[0])) {
+    const qtySum = tasks.reduce((s, t) => s + t.qty, 0);
+    const mSum = Math.round(tasks.reduce((s, t) => s + t.fabricM, 0) * 100) / 100;
+    cycles.push({
+      cycleNo,
+      isUrgent: false,
+      label: `${cycleNo}차 재고 보충`,
+      tasks,
+      totalQty: qtySum,
+      totalFabricM: mSum,
+    });
+  }
+
+  // 진행률 계산: (총 필요 수량 중 현재고 비율)
   const grandTotalGoal = rows.reduce((s, r) => s + r.targetStock + r.shipQty, 0);
   const overallProgress = grandTotalGoal > 0
     ? Math.min(100, Math.round((totalCurrent / grandTotalGoal) * 1000) / 10)
