@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bandal-inv-v11';
+const CACHE_NAME = 'bandal-inv-v12';
 const ASSETS = [
   './',
   './index.html',

@@ -13,6 +13,7 @@ const mainEl = document.getElementById('mainContent');
 const toastEl = document.getElementById('toast');
 const updatedBadgeEl = document.getElementById('lastUpdatedBadge');
 const printModalEl = document.getElementById('printModal');
+const actionModalEl = document.getElementById('actionModal');
 const printSheetEl = document.getElementById('printSheet');
 
 let printOptions = {
@@ -484,6 +485,58 @@ function openPrintModal() {
   });
 }
 
+function openQtyModal({ type, spec, needQty, doneCutQty, label }) {
+  const isCut = type === 'cut';
+  const remCut = Math.max(0, needQty - doneCutQty);
+  const defaultQty = isCut ? (remCut || needQty) : (doneCutQty > 0 ? Math.min(doneCutQty, needQty) : needQty);
+  const title = isCut ? `✂️ ${spec}mm 커팅 수량 입력` : `📦 ${spec}mm 포장 완료 입력`;
+  const subText = isCut
+    ? `목표 ${needQty.toLocaleString()}개 중 현재 ${doneCutQty.toLocaleString()}개 커팅됨 (${remCut.toLocaleString()}개 남음)`
+    : `목표 ${needQty.toLocaleString()}개 (현재 커팅 대기 ${doneCutQty.toLocaleString()}개)`;
+
+  actionModalEl.innerHTML = `
+    <div class="print-modal-box" style="max-width:360px;">
+      <div class="card-header" style="margin-bottom:8px;">
+        <h2 class="card-title">${title}</h2>
+        <button id="closeActionModalBtn" class="btn btn-outline btn-sm">닫기</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">${subText}</div>
+      <div class="form-group">
+        <label class="form-label">이번에 작업한 수량 (개)</label>
+        <input id="modalQtyInput" type="number" class="input" value="${defaultQty}" min="1" step="50" style="font-size:18px;font-weight:700;text-align:center;" />
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:12px;">
+        <button class="btn btn-outline btn-sm modal-preset" data-qty="500" style="flex:1;">500</button>
+        <button class="btn btn-outline btn-sm modal-preset" data-qty="1000" style="flex:1;">1,000</button>
+        <button class="btn btn-outline btn-sm modal-preset" data-qty="${defaultQty}" style="flex:1;">남은전체(${defaultQty})</button>
+      </div>
+      <button id="confirmActionModalBtn" class="btn ${isCut ? 'btn-primary' : 'btn-green'} btn-full">
+        ${isCut ? '✂️ 커팅 수량 반영' : '📦 포장 완료 (재고 반영)'}
+      </button>
+    </div>
+  `;
+  actionModalEl.classList.remove('hidden');
+
+  const inp = document.getElementById('modalQtyInput');
+  setTimeout(() => { inp.focus(); inp.select(); }, 50);
+
+  document.getElementById('closeActionModalBtn').addEventListener('click', () => {
+    actionModalEl.classList.add('hidden');
+  });
+  actionModalEl.querySelectorAll('.modal-preset').forEach((b) => {
+    b.addEventListener('click', () => {
+      inp.value = b.dataset.qty;
+    });
+  });
+  document.getElementById('confirmActionModalBtn').addEventListener('click', () => {
+    const qty = Number(inp.value);
+    if (!qty || qty <= 0) return showToast('수량을 입력해 주세요');
+    actionModalEl.classList.add('hidden');
+    if (isCut) addCutting(spec, qty, label);
+    else addProduction(spec, qty, label);
+  });
+}
+
 function getBoxStr(meters) {
   const perBox = Number(state.settings?.metersPerBox ?? 310);
   return `${calcBoxes(meters, perBox)}box`;
@@ -593,7 +646,7 @@ function renderWorkTab(plan) {
                 const cutBadge = cutDone
                   ? `<span class="badge badge-blue" style="margin-left:4px;">✂️ 커팅완료(포장대기)</span>`
                   : partialCut > 0
-                  ? `<span class="badge badge-blue" style="margin-left:4px;">✂️ ${partialCut}커팅</span>`
+                  ? `<span class="badge badge-blue" style="margin-left:4px;">✂️ ${partialCut.toLocaleString()}/${t.qty.toLocaleString()} (${(t.qty - partialCut).toLocaleString()} 남음)</span>`
                   : '';
                 return `
               <div class="task-row">
@@ -602,8 +655,8 @@ function renderWorkTab(plan) {
                   <span class="task-meta">${t.qty.toLocaleString()}개 · 원단 ${formatM(t.fabricM)} M (${getBoxStr(t.fabricM)})</span>
                 </div>
                 <div class="task-right" style="display:flex;gap:4px;">
-                  ${cutDone ? '' : `<button class="btn btn-outline btn-sm cut-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-label="${c.label}" style="padding:5px 8px;">✂️ 커팅</button>`}
-                  <button class="btn btn-green btn-sm complete-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-label="${c.label}" style="padding:5px 8px;">📦 포장</button>
+                  ${cutDone ? '' : `<button class="btn btn-outline btn-sm cut-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-done="${partialCut}" data-label="${c.label}" style="padding:5px 8px;">✂️ 커팅</button>`}
+                  <button class="btn btn-green btn-sm complete-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-done="${cutDone ? t.qty : partialCut}" data-label="${c.label}" style="padding:5px 8px;">📦 포장</button>
                 </div>
               </div>`;
               })
@@ -968,12 +1021,24 @@ function bindEvents() {
   });
   document.querySelectorAll('.cut-task-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      addCutting(btn.dataset.spec, btn.dataset.qty, btn.dataset.label);
+      openQtyModal({
+        type: 'cut',
+        spec: Number(btn.dataset.spec),
+        needQty: Number(btn.dataset.qty),
+        doneCutQty: Number(btn.dataset.done || 0),
+        label: btn.dataset.label,
+      });
     });
   });
   document.querySelectorAll('.complete-task-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      addProduction(btn.dataset.spec, btn.dataset.qty, btn.dataset.label);
+      openQtyModal({
+        type: 'pack',
+        spec: Number(btn.dataset.spec),
+        needQty: Number(btn.dataset.qty),
+        doneCutQty: Number(btn.dataset.done || 0),
+        label: btn.dataset.label,
+      });
     });
   });
   document.querySelectorAll('.undo-log-btn').forEach((btn) => {
