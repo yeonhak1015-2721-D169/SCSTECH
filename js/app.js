@@ -129,7 +129,7 @@ function buildScheduleRows(plan) {
     itemMap.set(r.spec, { ...r });
   }
 
-  // 1) 위쪽: 발주서 출하 물량 (전 품목 빠짐없이 포함, 현재고 확보분은 커팅 'o' 자동 표기)
+  // 1) 위쪽: 발주서 출하 물량 (전 품목 빠짐없이, 쪼개지 않고 총 수량 그대로 표기)
   const shipRows = [];
   const sortedOrders = [...activeOrders].sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'));
   const usedStockForShip = new Map();
@@ -139,32 +139,30 @@ function buildScheduleRows(plan) {
     const lines = [...(o.lines || [])].sort((a, b) => b.spec - a.spec);
     for (const l of lines) {
       const spec = Number(l.spec);
-      let rem = Number(l.qty || 0);
+      const qty = Number(l.qty || 0);
+      if (qty <= 0) continue;
       const info = itemMap.get(spec);
-      const unit = info?.cycleUnit || 1000;
       const curStock = info?.currentStock || 0;
-      let alreadyUsed = usedStockForShip.get(spec) || 0;
-      let availStock = Math.max(0, curStock - alreadyUsed);
+      const alreadyUsed = usedStockForShip.get(spec) || 0;
+      const availStock = Math.max(0, curStock - alreadyUsed);
 
-      while (rem > 0) {
-        const chunk = Math.min(rem, unit);
-        const cutDone = availStock >= chunk;
-        if (availStock > 0) {
-          const take = Math.min(availStock, chunk);
-          availStock -= take;
-          alreadyUsed += take;
-          usedStockForShip.set(spec, alreadyUsed);
-        }
-        const m = Math.round(((spec + margin) * chunk / 1000) * 100) / 100;
-        shipRows.push({
-          spec,
-          qty: chunk,
-          due: dateLabel,
-          cut: cutDone ? 'o' : '',
-          note: printOptions.showNote ? `${formatM(m)}M (${getBoxStr(m)})` : '',
-        });
-        rem -= chunk;
+      let cutMark = '';
+      if (availStock >= qty) {
+        cutMark = 'o';
+        usedStockForShip.set(spec, alreadyUsed + qty);
+      } else if (availStock > 0) {
+        cutMark = `${availStock}`;
+        usedStockForShip.set(spec, alreadyUsed + availStock);
       }
+
+      const m = Math.round(((spec + margin) * qty / 1000) * 100) / 100;
+      shipRows.push({
+        spec,
+        qty,
+        due: dateLabel,
+        cut: cutMark,
+        note: printOptions.showNote ? `${formatM(m)}M (${getBoxStr(m)})` : '',
+      });
     }
   }
 
