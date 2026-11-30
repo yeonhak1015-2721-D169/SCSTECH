@@ -210,6 +210,7 @@ function computeOrderAllocations() {
   const activeOrders = (state.orders || [])
     .filter((o) => !o.shipped)
     .sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'));
+  const stockMap = new Map((state.items || []).map((it) => [Number(it.spec), Number(it.currentStock || 0)]));
   const usedStock = new Map();
   const orderMap = new Map();
 
@@ -218,7 +219,7 @@ function computeOrderAllocations() {
     const allocLines = lines.map((l) => {
       const spec = Number(l.spec);
       const qty = Number(l.qty || 0);
-      const curStock = Number(state.inventory?.[spec] ?? 0);
+      const curStock = stockMap.get(spec) ?? 0;
       const used = usedStock.get(spec) || 0;
       const avail = Math.max(0, curStock - used);
       const allocated = Math.min(qty, avail);
@@ -266,12 +267,12 @@ function buildSheetHTML(plan) {
       <table class="sheet-table">
         <thead>
           <tr>
-            <th style="width:18%;">출하예정</th>
-            <th style="width:14%;">사이즈</th>
-            <th style="width:14%;">발주수량</th>
-            <th style="width:16%;">확보(재고)</th>
-            <th style="width:16%;">상태</th>
-            <th style="width:22%;">출하체크 / 비고</th>
+            <th style="width:17%;">출하예정</th>
+            <th style="width:12%;">사이즈</th>
+            <th style="width:14%;">발주</th>
+            <th style="width:14%;">확보</th>
+            <th style="width:20%;">상태</th>
+            <th style="width:23%;">출하/비고</th>
           </tr>
         </thead>
         <tbody>
