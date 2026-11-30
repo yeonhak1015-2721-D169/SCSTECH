@@ -85,23 +85,14 @@ export function computePlan(state) {
       shipReady: cur >= ship,
     });
 
-    // 1순위: 최우선 출하 부족분 배정 (사이클 단위로 1차/잔량 분리)
+    // 1순위: 최우선 출하 부족분 배정 (1,000개 단위로 끊지 않고 부족분 총 수량 통합)
     if (urgentNeed > 0) {
-      let remUrgent = urgentNeed;
-      let chunkIdx = 0;
-      while (remUrgent > 0) {
-        const chunk = Math.min(remUrgent, unit);
-        const task = {
-          spec,
-          qty: chunk,
-          fabricM: calcFabricMeters(spec, chunk, margin),
-          isUrgent: true,
-        };
-        if (chunkIdx === 0) urgentMainTasks.push(task);
-        else urgentRemTasks.push(task);
-        remUrgent -= chunk;
-        chunkIdx++;
-      }
+      urgentMainTasks.push({
+        spec,
+        qty: urgentNeed,
+        fabricM: calcFabricMeters(spec, urgentNeed, margin),
+        isUrgent: true,
+      });
     }
 
     // 2순위: 출하 물량 확보(출하 차감) 후 남은 재고를 기준으로 목표재고까지 사이클 배정
@@ -148,21 +139,8 @@ export function computePlan(state) {
     cycles.push({
       cycleNo: 0,
       isUrgent: true,
-      label: '🔥 최우선 · 출하 부족분 (1차)',
+      label: '🔥 최우선 · 출하 부족분',
       tasks: urgentMainTasks,
-      totalQty: qtySum,
-      totalFabricM: mSum,
-    });
-  }
-
-  if (urgentRemTasks.length) {
-    const qtySum = urgentRemTasks.reduce((s, t) => s + t.qty, 0);
-    const mSum = Math.round(urgentRemTasks.reduce((s, t) => s + t.fabricM, 0) * 100) / 100;
-    cycles.push({
-      cycleNo: 0.5,
-      isUrgent: true,
-      label: '🔥 최우선 · 출하 부족분 (잔량)',
-      tasks: urgentRemTasks,
       totalQty: qtySum,
       totalFabricM: mSum,
     });
