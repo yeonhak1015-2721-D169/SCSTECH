@@ -18,6 +18,7 @@ export function getDefaultState() {
     items: [],
     orders: [],
     logs: [],
+    cuttingPending: {},
   };
 }
 
@@ -36,6 +37,7 @@ export function loadState() {
       items: Array.isArray(parsed.items) ? parsed.items : [],
       orders: Array.isArray(parsed.orders) ? parsed.orders : [],
       logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+      cuttingPending: parsed.cuttingPending && typeof parsed.cuttingPending === 'object' ? parsed.cuttingPending : {},
     };
   } catch {
     return getDefaultState();

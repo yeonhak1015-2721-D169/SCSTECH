@@ -48,7 +48,14 @@ function addProduction(spec, qty, note = '작업 완료') {
   const item = state.items.find((i) => Number(i.spec) === numSpec);
   if (!item) return;
 
+  if (!state.cuttingPending || typeof state.cuttingPending !== 'object') state.cuttingPending = {};
   item.currentStock = Number(item.currentStock || 0) + numQty;
+  const curCut = Number(state.cuttingPending[numSpec] || 0);
+  if (curCut > 0) {
+    const nextCut = Math.max(0, curCut - numQty);
+    if (nextCut === 0) delete state.cuttingPending[numSpec];
+    else state.cuttingPending[numSpec] = nextCut;
+  }
   state.logs.unshift({
     id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     type: 'produce',
@@ -59,7 +66,26 @@ function addProduction(spec, qty, note = '작업 완료') {
   });
   if (state.logs.length > 100) state.logs = state.logs.slice(0, 100);
   commit();
-  showToast(`${numSpec}mm +${numQty.toLocaleString()}개 반영됨`);
+  showToast(`${numSpec}mm +${numQty.toLocaleString()}개 포장완료 (재고 반영)`);
+}
+
+function addCutting(spec, qty, note = '') {
+  const numSpec = Number(spec);
+  const numQty = Number(qty);
+  if (!numQty || numQty <= 0) return showToast('수량을 확인해 주세요');
+  if (!state.cuttingPending || typeof state.cuttingPending !== 'object') state.cuttingPending = {};
+  state.cuttingPending[numSpec] = Number(state.cuttingPending[numSpec] || 0) + numQty;
+  state.logs.unshift({
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    type: 'cut',
+    spec: numSpec,
+    qty: numQty,
+    note,
+    at: new Date().toISOString(),
+  });
+  if (state.logs.length > 100) state.logs = state.logs.slice(0, 100);
+  commit();
+  showToast(`${numSpec}mm ${numQty.toLocaleString()}개 커팅완료 (포장 대기)`);
 }
 
 function undoLog(logId) {
@@ -70,6 +96,12 @@ function undoLog(logId) {
     const item = state.items.find((i) => Number(i.spec) === Number(log.spec));
     if (item) {
       item.currentStock = Math.max(0, Number(item.currentStock || 0) - Number(log.qty));
+    }
+  } else if (log.type === 'cut') {
+    if (state.cuttingPending && state.cuttingPending[log.spec]) {
+      const nextCut = Math.max(0, Number(state.cuttingPending[log.spec]) - Number(log.qty));
+      if (nextCut === 0) delete state.cuttingPending[log.spec];
+      else state.cuttingPending[log.spec] = nextCut;
     }
   } else if (log.type === 'ship') {
     const order = state.orders.find((o) => o.id === log.orderId);
@@ -290,13 +322,24 @@ function buildSheetHTML(plan) {
 
   if (printOptions.mode === 'prod_only') {
     const rows = [];
+    const cutPool = { ...(state.cuttingPending || {}) };
     for (const c of plan.cycles) {
       const tag = c.isUrgent ? '최우선' : c.label.replace(' 사이클', '').replace(' (재고 보충)', '');
       for (const t of c.tasks) {
+        const availCut = Number(cutPool[t.spec] || 0);
+        let cutMark = '';
+        if (availCut >= t.qty) {
+          cutMark = 'o';
+          cutPool[t.spec] = availCut - t.qty;
+        } else if (availCut > 0) {
+          cutMark = `${availCut}`;
+          cutPool[t.spec] = 0;
+        }
         rows.push({
           spec: t.spec,
           qty: t.qty,
           tag,
+          cut: cutMark,
           note: printOptions.showNote ? `${formatM(t.fabricM)}M (${getBoxStr(t.fabricM)})` : '',
         });
       }
@@ -320,7 +363,7 @@ function buildSheetHTML(plan) {
             .map((r) =>
               r.blank
                 ? `<tr><td></td><td></td><td></td><td></td><td></td><td></td></tr>`
-                : `<tr><td>${r.spec}</td><td>${r.qty}</td><td>${r.tag}</td><td></td><td></td><td>${r.note || ''}</td></tr>`
+                : `<tr><td>${r.spec}</td><td>${r.qty}</td><td>${r.tag}</td><td>${r.cut || ''}</td><td></td><td>${r.note || ''}</td></tr>`
             )
             .join('')}
         </tbody>
@@ -503,17 +546,18 @@ function renderWorkTab(plan) {
       <div class="card-header">
         <h2 class="card-title">✏️ 오늘 작업 실적 입력</h2>
       </div>
-      <div class="quick-input-grid">
+      <div class="quick-input-grid" style="grid-template-columns: 1fr 86px;">
         <select id="quickSpec" class="input">
-          ${rows.map((r) => `<option value="${r.spec}">${r.spec}mm (현재 ${r.currentStock.toLocaleString()} / 목표 ${r.targetStock.toLocaleString()})</option>`).join('')}
+          ${rows.map((r) => `<option value="${r.spec}">${r.spec}mm (재고 ${r.currentStock.toLocaleString()} / 목표 ${r.targetStock.toLocaleString()})</option>`).join('')}
         </select>
         <input id="quickQty" type="number" class="input input-sm" value="500" step="100" min="1" />
-        <button id="quickAddBtn" class="btn btn-accent">반영</button>
       </div>
       <div style="display:flex;gap:6px;margin-top:8px;">
-        <button class="btn btn-outline btn-sm quick-preset" data-qty="500">+500개</button>
-        <button class="btn btn-outline btn-sm quick-preset" data-qty="1000">+1,000개</button>
-        <button class="btn btn-outline btn-sm quick-preset" data-qty="1500">+1,500개</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="500">+500</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="1000">+1,000</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="1500">+1,500</button>
+        <button id="quickCutBtn" class="btn btn-primary btn-sm" style="flex:1;">✂️ 커팅만</button>
+        <button id="quickAddBtn" class="btn btn-green btn-sm" style="flex:1;">📦 포장완료</button>
       </div>
     </div>
   `;
@@ -525,6 +569,7 @@ function renderWorkTab(plan) {
       </div>
     `;
   } else {
+    const cutPool = { ...(state.cuttingPending || {}) };
     for (const c of cycles) {
       html += `
       <div class="card" style="${c.isUrgent ? 'border:1.5px solid #f97316;background:#fffaf5;' : ''}">
@@ -534,18 +579,34 @@ function renderWorkTab(plan) {
           </div>
           <div>
             ${c.tasks
-              .map(
-                (t) => `
+              .map((t) => {
+                const availCut = Number(cutPool[t.spec] || 0);
+                let cutDone = false;
+                let partialCut = 0;
+                if (availCut >= t.qty) {
+                  cutDone = true;
+                  cutPool[t.spec] = availCut - t.qty;
+                } else if (availCut > 0) {
+                  partialCut = availCut;
+                  cutPool[t.spec] = 0;
+                }
+                const cutBadge = cutDone
+                  ? `<span class="badge badge-blue" style="margin-left:4px;">✂️ 커팅완료(포장대기)</span>`
+                  : partialCut > 0
+                  ? `<span class="badge badge-blue" style="margin-left:4px;">✂️ ${partialCut}커팅</span>`
+                  : '';
+                return `
               <div class="task-row">
                 <div class="task-left">
-                  <span class="task-spec">${t.spec}mm</span>
+                  <span class="task-spec">${t.spec}mm ${cutBadge}</span>
                   <span class="task-meta">${t.qty.toLocaleString()}개 · 원단 ${formatM(t.fabricM)} M (${getBoxStr(t.fabricM)})</span>
                 </div>
-                <div class="task-right">
-                  <button class="btn btn-green btn-sm complete-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-label="${c.label}">완료</button>
+                <div class="task-right" style="display:flex;gap:4px;">
+                  ${cutDone ? '' : `<button class="btn btn-outline btn-sm cut-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-label="${c.label}" style="padding:5px 8px;">✂️ 커팅</button>`}
+                  <button class="btn btn-green btn-sm complete-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-label="${c.label}" style="padding:5px 8px;">📦 포장</button>
                 </div>
-              </div>`
-              )
+              </div>`;
+              })
               .join('')}
           </div>
         </div>
@@ -567,7 +628,9 @@ function renderWorkTab(plan) {
               const tStr = `${dt.getMonth() + 1}/${dt.getDate()} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
               const desc =
                 l.type === 'produce'
-                  ? `${l.spec}mm +${Number(l.qty).toLocaleString()}개 (${l.note || '생산'})`
+                  ? `📦 ${l.spec}mm +${Number(l.qty).toLocaleString()}개 포장완료 (${l.note || '생산'})`
+                  : l.type === 'cut'
+                  ? `✂️ ${l.spec}mm ${Number(l.qty).toLocaleString()}개 커팅완료 (${l.note || '커팅'})`
                   : l.note || '출하 완료';
               return `
                 <div class="task-row">
@@ -881,18 +944,31 @@ function bindEvents() {
   if (openPrintBtn) {
     openPrintBtn.addEventListener('click', openPrintModal);
   }
+  const quickCutBtn = document.getElementById('quickCutBtn');
+  if (quickCutBtn) {
+    quickCutBtn.addEventListener('click', () => {
+      const spec = document.getElementById('quickSpec').value;
+      const qty = Number(document.getElementById('quickQty').value);
+      addCutting(spec, qty, '일일 커팅');
+    });
+  }
   const quickAddBtn = document.getElementById('quickAddBtn');
   if (quickAddBtn) {
     quickAddBtn.addEventListener('click', () => {
       const spec = document.getElementById('quickSpec').value;
       const qty = Number(document.getElementById('quickQty').value);
-      addProduction(spec, qty, '일일 실적 입력');
+      addProduction(spec, qty, '일일 포장완료');
     });
   }
   document.querySelectorAll('.quick-preset').forEach((btn) => {
     btn.addEventListener('click', () => {
       const el = document.getElementById('quickQty');
       if (el) el.value = btn.dataset.qty;
+    });
+  });
+  document.querySelectorAll('.cut-task-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      addCutting(btn.dataset.spec, btn.dataset.qty, btn.dataset.label);
     });
   });
   document.querySelectorAll('.complete-task-btn').forEach((btn) => {
