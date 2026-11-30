@@ -16,7 +16,7 @@ const printModalEl = document.getElementById('printModal');
 const printSheetEl = document.getElementById('printSheet');
 
 let printOptions = {
-  mode: 'ship_first', // 'ship_first' | 'cycle'
+  mode: 'ship_only', // 'ship_only' | 'prod_only' | 'ship_first'
   showNote: false,
 };
 
@@ -205,8 +205,163 @@ function buildScheduleRows(plan) {
   return result;
 }
 
+// 납기 빠른 순 발주서 품목별 현재고 배분 계산 (출하관리표 연동)
+function computeOrderAllocations() {
+  const activeOrders = (state.orders || [])
+    .filter((o) => !o.shipped)
+    .sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'));
+  const usedStock = new Map();
+  const orderMap = new Map();
+
+  for (const o of activeOrders) {
+    const lines = [...(o.lines || [])].sort((a, b) => b.spec - a.spec);
+    const allocLines = lines.map((l) => {
+      const spec = Number(l.spec);
+      const qty = Number(l.qty || 0);
+      const curStock = Number(state.inventory?.[spec] ?? 0);
+      const used = usedStock.get(spec) || 0;
+      const avail = Math.max(0, curStock - used);
+      const allocated = Math.min(qty, avail);
+      usedStock.set(spec, used + allocated);
+      return {
+        spec,
+        qty,
+        allocated,
+        shortage: Math.max(0, qty - allocated),
+        done: allocated >= qty && qty > 0,
+      };
+    });
+    const totalQty = allocLines.reduce((s, x) => s + x.qty, 0);
+    const totalAlloc = allocLines.reduce((s, x) => s + x.allocated, 0);
+    orderMap.set(o.id, { allocLines, totalQty, totalAlloc });
+  }
+  return { activeOrders, orderMap };
+}
+
 function buildSheetHTML(plan) {
-  const rows = buildScheduleRows(plan);
+  const margin = Number(state.settings?.fabricMarginMm ?? 10);
+  const { activeOrders, orderMap } = computeOrderAllocations();
+
+  if (printOptions.mode === 'ship_only') {
+    const rows = [];
+    for (const o of activeOrders) {
+      const due = formatKorDate(o.dueDate);
+      const alloc = orderMap.get(o.id);
+      for (const l of alloc.allocLines) {
+        const m = Math.round(((l.spec + margin) * l.qty / 1000) * 100) / 100;
+        const statusStr = l.done ? '완료 (o)' : `${l.shortage} 부족`;
+        rows.push({
+          due,
+          spec: l.spec,
+          qty: l.qty,
+          allocated: l.allocated,
+          statusStr,
+          note: printOptions.showNote ? `${formatM(m)}M (${getBoxStr(m)})` : '',
+        });
+      }
+      rows.push({ blank: true });
+    }
+    return `
+      <h1 class="sheet-title">출하 관리표</h1>
+      <table class="sheet-table">
+        <thead>
+          <tr>
+            <th style="width:18%;">출하예정</th>
+            <th style="width:14%;">사이즈</th>
+            <th style="width:14%;">발주수량</th>
+            <th style="width:16%;">확보(재고)</th>
+            <th style="width:16%;">상태</th>
+            <th style="width:22%;">출하체크 / 비고</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map((r) =>
+              r.blank
+                ? `<tr><td></td><td></td><td></td><td></td><td></td><td></td></tr>`
+                : `<tr><td>${r.due}</td><td>${r.spec}</td><td>${r.qty}</td><td>${r.allocated}</td><td>${r.statusStr}</td><td>${r.note || ''}</td></tr>`
+            )
+            .join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  if (printOptions.mode === 'prod_only') {
+    const rows = [];
+    for (const c of plan.cycles) {
+      const tag = c.isUrgent ? '최우선' : c.label.replace(' 사이클', '').replace(' (재고 보충)', '');
+      for (const t of c.tasks) {
+        rows.push({
+          spec: t.spec,
+          qty: t.qty,
+          tag,
+          note: printOptions.showNote ? `${formatM(t.fabricM)}M (${getBoxStr(t.fabricM)})` : '',
+        });
+      }
+      rows.push({ blank: true });
+    }
+    return `
+      <h1 class="sheet-title">쫄대 생산 계획표</h1>
+      <table class="sheet-table">
+        <thead>
+          <tr>
+            <th style="width:16%;">사이즈</th>
+            <th style="width:16%;">수량</th>
+            <th style="width:18%;">구분</th>
+            <th style="width:13%;">커팅</th>
+            <th style="width:13%;">포장</th>
+            <th style="width:24%;">비고</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map((r) =>
+              r.blank
+                ? `<tr><td></td><td></td><td></td><td></td><td></td><td></td></tr>`
+                : `<tr><td>${r.spec}</td><td>${r.qty}</td><td>${r.tag}</td><td></td><td></td><td>${r.note || ''}</td></tr>`
+            )
+            .join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  // ship_first: 통합 양식
+  const shipRows = [];
+  for (const o of activeOrders) {
+    const due = formatKorDate(o.dueDate);
+    const alloc = orderMap.get(o.id);
+    for (const l of alloc.allocLines) {
+      const m = Math.round(((l.spec + margin) * l.qty / 1000) * 100) / 100;
+      const cutMark = l.done ? 'o' : (l.allocated > 0 ? `${l.allocated}` : '');
+      shipRows.push({
+        spec: l.spec,
+        qty: l.qty,
+        due,
+        cut: cutMark,
+        note: printOptions.showNote ? `${formatM(m)}M (${getBoxStr(m)})` : '',
+      });
+    }
+  }
+  const stockRows = [];
+  for (const c of plan.cycles) {
+    if (c.isUrgent) continue;
+    for (const t of c.tasks) {
+      stockRows.push({
+        spec: t.spec,
+        qty: t.qty,
+        due: '-',
+        cut: '',
+        note: printOptions.showNote ? `${formatM(t.fabricM)}M (${getBoxStr(t.fabricM)})` : '',
+      });
+    }
+  }
+  const rows = [...shipRows];
+  if (shipRows.length && stockRows.length) rows.push({ blank: true });
+  rows.push(...stockRows);
+  rows.push({ blank: true });
+
   return `
     <h1 class="sheet-title">쫄대 작업 일정</h1>
     <table class="sheet-table">
@@ -241,12 +396,13 @@ function openPrintModal() {
   printModalEl.innerHTML = `
     <div class="print-modal-box">
       <div class="card-header">
-        <h2 class="card-title">🖨️ 쫄대 작업 일정 출력</h2>
+        <h2 class="card-title">🖨️ 작업·출하 일정표 출력</h2>
         <button id="closePrintModalBtn" class="btn btn-outline btn-sm">닫기</button>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
-        <button class="btn btn-sm ${printOptions.mode === 'ship_first' ? 'btn-primary' : 'btn-outline'}" id="optShipFirst">출하일 우선 (사진양식)</button>
-        <button class="btn btn-sm ${printOptions.mode === 'cycle' ? 'btn-primary' : 'btn-outline'}" id="optCycle">사이클 순서 (1·2·3차)</button>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:8px;">
+        <button class="btn btn-sm ${printOptions.mode === 'ship_only' ? 'btn-primary' : 'btn-outline'}" id="optShipOnly" style="padding:7px 4px;font-size:12px;">📦 출하관리표</button>
+        <button class="btn btn-sm ${printOptions.mode === 'prod_only' ? 'btn-primary' : 'btn-outline'}" id="optProdOnly" style="padding:7px 4px;font-size:12px;">🏭 생산계획표</button>
+        <button class="btn btn-sm ${printOptions.mode === 'ship_first' ? 'btn-primary' : 'btn-outline'}" id="optShipFirst" style="padding:7px 4px;font-size:12px;">📋 통합양식</button>
       </div>
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:6px;cursor:pointer;">
         <input type="checkbox" id="optShowNote" ${printOptions.showNote ? 'checked' : ''} />
@@ -263,12 +419,16 @@ function openPrintModal() {
   document.getElementById('closePrintModalBtn').addEventListener('click', () => {
     printModalEl.classList.add('hidden');
   });
-  document.getElementById('optShipFirst').addEventListener('click', () => {
-    printOptions.mode = 'ship_first';
+  document.getElementById('optShipOnly').addEventListener('click', () => {
+    printOptions.mode = 'ship_only';
     openPrintModal();
   });
-  document.getElementById('optCycle').addEventListener('click', () => {
-    printOptions.mode = 'cycle';
+  document.getElementById('optProdOnly').addEventListener('click', () => {
+    printOptions.mode = 'prod_only';
+    openPrintModal();
+  });
+  document.getElementById('optShipFirst').addEventListener('click', () => {
+    printOptions.mode = 'ship_first';
     openPrintModal();
   });
   document.getElementById('optShowNote').addEventListener('change', (e) => {
@@ -578,34 +738,51 @@ function renderOrdersTab() {
 
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">🚚 출하 예정 목록</h2>
+        <h2 class="card-title">🚚 출하 예정 목록 (생산 자동 연동)</h2>
         <span class="badge badge-orange">${activeOrders.length}건 대기</span>
       </div>
       ${
         activeOrders.length
-          ? activeOrders
-              .map((o) => {
-                const totalQ = (o.lines || []).reduce((s, l) => s + Number(l.qty || 0), 0);
-                return `
-                  <div style="border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px;">
-                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                      <div>
-                        <strong style="font-size:14px;">${o.dueDate || '출하일 미정'}</strong>
-                        ${o.orderNo ? `<span style="font-size:12px;color:var(--muted);margin-left:6px;">(${o.orderNo})</span>` : ''}
+          ? (() => {
+              const { orderMap } = computeOrderAllocations();
+              return activeOrders
+                .map((o) => {
+                  const totalQ = (o.lines || []).reduce((s, l) => s + Number(l.qty || 0), 0);
+                  const alloc = orderMap.get(o.id);
+                  return `
+                    <div style="border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px;">
+                      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                        <div>
+                          <strong style="font-size:14px;">${o.dueDate || '출하일 미정'}</strong>
+                          ${o.orderNo ? `<span style="font-size:12px;color:var(--muted);margin-left:6px;">(${o.orderNo})</span>` : ''}
+                        </div>
+                        <span class="badge ${alloc && alloc.totalAlloc >= totalQ ? 'badge-green' : 'badge-blue'}">확보 ${alloc ? alloc.totalAlloc.toLocaleString() : 0} / ${totalQ.toLocaleString()}개</span>
                       </div>
-                      <span class="badge badge-blue">총 ${totalQ.toLocaleString()}개</span>
+                      <div class="order-lines-grid">
+                        ${(alloc ? alloc.allocLines : []).map((l) => {
+                          const pct = l.qty > 0 ? Math.min(100, Math.round((l.allocated / l.qty) * 100)) : 0;
+                          return `
+                            <div class="order-line-item">
+                              <div class="order-line-top">
+                                <strong>${l.spec}mm · ${l.qty.toLocaleString()}개</strong>
+                                <span class="${l.done ? 'order-badge-ok' : 'order-badge-short'}">
+                                  ${l.done ? '확보 완료' : `${l.allocated.toLocaleString()} / ${l.qty.toLocaleString()} (${l.shortage.toLocaleString()} 부족)`}
+                                </span>
+                              </div>
+                              <div class="order-line-bar"><div class="order-line-fill ${l.done ? 'done' : ''}" style="width:${pct}%"></div></div>
+                            </div>
+                          `;
+                        }).join('')}
+                      </div>
+                      <div style="display:flex;gap:8px;">
+                        <button class="btn btn-green btn-sm ship-order-btn" data-id="${o.id}" style="flex:1;">출하 완료 (재고 차감)</button>
+                        <button class="btn btn-outline btn-sm delete-order-btn" data-id="${o.id}">삭제</button>
+                      </div>
                     </div>
-                    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5;">
-                      ${(o.lines || []).map((l) => `${l.spec}mm: ${Number(l.qty).toLocaleString()}개`).join(' · ')}
-                    </div>
-                    <div style="display:flex;gap:8px;">
-                      <button class="btn btn-green btn-sm ship-order-btn" data-id="${o.id}" style="flex:1;">출하 완료 (재고 차감)</button>
-                      <button class="btn btn-outline btn-sm delete-order-btn" data-id="${o.id}">삭제</button>
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')
+                  `;
+                })
+                .join('');
+            })()
           : `<div class="empty-state">대기 중인 출하 발주가 없습니다.</div>`
       }
     </div>

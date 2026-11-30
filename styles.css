@@ -368,6 +368,16 @@ th { font-size: 11px; color: var(--muted); font-weight: 600; }
   color: #000;
 }
 
+/* 발주 품목별 생산 연동 진행률 */
+.order-lines-grid { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.order-line-item { background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; }
+.order-line-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; margin-bottom: 4px; }
+.order-badge-ok { font-size: 11px; font-weight: 800; color: var(--green); background: var(--green-bg); padding: 2px 7px; border-radius: 999px; }
+.order-badge-short { font-size: 11px; font-weight: 800; color: #b45309; background: var(--orange-bg); padding: 2px 7px; border-radius: 999px; }
+.order-line-bar { height: 6px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
+.order-line-fill { height: 100%; background: var(--primary); border-radius: 999px; transition: width 0.2s; }
+.order-line-fill.done { background: var(--green); }
+
 @media print {
   @page {
     size: A4 portrait;
