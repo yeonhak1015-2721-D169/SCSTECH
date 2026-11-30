@@ -12,6 +12,13 @@ let scanLoading = false;
 const mainEl = document.getElementById('mainContent');
 const toastEl = document.getElementById('toast');
 const updatedBadgeEl = document.getElementById('lastUpdatedBadge');
+const printModalEl = document.getElementById('printModal');
+const printSheetEl = document.getElementById('printSheet');
+
+let printOptions = {
+  mode: 'ship_first', // 'ship_first' | 'cycle'
+  showNote: false,
+};
 
 function showToast(msg) {
   toastEl.textContent = msg;
@@ -103,6 +110,172 @@ function completeShipment(orderId) {
   showToast('출하 완료 처리 및 재고 차감됨');
 }
 
+function formatKorDate(iso) {
+  if (!iso) return '-';
+  const parts = iso.split('-');
+  if (parts.length === 3) {
+    return `${Number(parts[1])}월 ${String(Number(parts[2])).padStart(2, '0')}일`;
+  }
+  return iso;
+}
+
+function buildScheduleRows(plan) {
+  const activeOrders = (state.orders || []).filter((o) => !o.shipped);
+  const shipDateMap = new Map();
+  for (const o of activeOrders) {
+    const label = formatKorDate(o.dueDate);
+    for (const l of o.lines || []) {
+      if (!shipDateMap.has(l.spec)) shipDateMap.set(l.spec, { qty: 0, dateLabel: label });
+      shipDateMap.get(l.spec).qty += Number(l.qty || 0);
+    }
+  }
+
+  const margin = Number(state.settings?.fabricMarginMm ?? 10);
+
+  if (printOptions.mode === 'cycle') {
+    const out = [];
+    for (const c of plan.cycles) {
+      for (const t of c.tasks) {
+        const sInfo = shipDateMap.get(t.spec);
+        out.push({
+          spec: t.spec,
+          qty: t.qty,
+          due: sInfo ? sInfo.dateLabel : '-',
+          note: printOptions.showNote ? `${formatM(t.fabricM)}M (${getBoxStr(t.fabricM)})` : '',
+        });
+      }
+      out.push({ blank: true });
+    }
+    return out;
+  }
+
+  // ship_first: 출하예정 물량 먼저 (단위별로 쪼개서), 빈 줄, 나머지 재고보충 '-' 물량
+  const shipRows = [];
+  const stockRows = [];
+
+  for (const r of plan.rows) {
+    if (r.needProd <= 0) continue;
+    let rem = r.needProd;
+    const unit = r.cycleUnit || 1000;
+    const sInfo = shipDateMap.get(r.spec);
+    // 실제 출하를 위해 추가 생산이 필요한 분량(출하수량 - 현재고)과 재고보충분 구분
+    let shipNeed = sInfo ? Math.max(0, sInfo.qty - r.currentStock) : 0;
+
+    while (rem > 0) {
+      const chunk = Math.min(rem, unit);
+      const m = Math.round(((r.spec + margin) * chunk / 1000) * 100) / 100;
+      const note = printOptions.showNote ? `${formatM(m)}M (${getBoxStr(m)})` : '';
+      if (shipNeed > 0) {
+        const forShip = Math.min(chunk, shipNeed);
+        shipRows.push({
+          spec: r.spec,
+          qty: forShip,
+          due: sInfo.dateLabel,
+          note: printOptions.showNote ? `${formatM(((r.spec + margin) * forShip) / 1000)}M` : '',
+        });
+        shipNeed -= forShip;
+        if (chunk > forShip) {
+          stockRows.push({
+            spec: r.spec,
+            qty: chunk - forShip,
+            due: '-',
+            note: '',
+          });
+        }
+      } else {
+        stockRows.push({
+          spec: r.spec,
+          qty: chunk,
+          due: '-',
+          note,
+        });
+      }
+      rem -= chunk;
+    }
+  }
+
+  const result = [...shipRows];
+  if (shipRows.length && stockRows.length) result.push({ blank: true });
+  result.push(...stockRows);
+  result.push({ blank: true });
+  return result;
+}
+
+function buildSheetHTML(plan) {
+  const rows = buildScheduleRows(plan);
+  return `
+    <h1 class="sheet-title">쫄대 작업 일정</h1>
+    <table class="sheet-table">
+      <thead>
+        <tr>
+          <th style="width:16%;">사이즈</th>
+          <th style="width:16%;">수량</th>
+          <th style="width:22%;">출하예정</th>
+          <th style="width:13%;">커팅</th>
+          <th style="width:13%;">포장</th>
+          <th style="width:20%;">비고</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows
+          .map((r) =>
+            r.blank
+              ? `<tr><td></td><td></td><td></td><td></td><td></td><td></td></tr>`
+              : `<tr><td>${r.spec}</td><td>${r.qty}</td><td>${r.due}</td><td></td><td></td><td>${r.note || ''}</td></tr>`
+          )
+          .join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function openPrintModal() {
+  const plan = computePlan(state);
+  const sheetHtml = buildSheetHTML(plan);
+  printSheetEl.innerHTML = sheetHtml;
+
+  printModalEl.innerHTML = `
+    <div class="print-modal-box">
+      <div class="card-header">
+        <h2 class="card-title">🖨️ 쫄대 작업 일정 출력</h2>
+        <button id="closePrintModalBtn" class="btn btn-outline btn-sm">닫기</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+        <button class="btn btn-sm ${printOptions.mode === 'ship_first' ? 'btn-primary' : 'btn-outline'}" id="optShipFirst">출하일 우선 (사진양식)</button>
+        <button class="btn btn-sm ${printOptions.mode === 'cycle' ? 'btn-primary' : 'btn-outline'}" id="optCycle">사이클 순서 (1·2·3차)</button>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:6px;cursor:pointer;">
+        <input type="checkbox" id="optShowNote" ${printOptions.showNote ? 'checked' : ''} />
+        비고란에 필요 원단(M/box) 같이 표시하기
+      </label>
+      <div class="sheet-preview">${sheetHtml}</div>
+      <div style="display:flex;gap:8px;margin-top:12px;">
+        <button id="doPrintBtn" class="btn btn-green btn-full">🖨️ 인쇄 / PDF로 저장</button>
+      </div>
+    </div>
+  `;
+  printModalEl.classList.remove('hidden');
+
+  document.getElementById('closePrintModalBtn').addEventListener('click', () => {
+    printModalEl.classList.add('hidden');
+  });
+  document.getElementById('optShipFirst').addEventListener('click', () => {
+    printOptions.mode = 'ship_first';
+    openPrintModal();
+  });
+  document.getElementById('optCycle').addEventListener('click', () => {
+    printOptions.mode = 'cycle';
+    openPrintModal();
+  });
+  document.getElementById('optShowNote').addEventListener('change', (e) => {
+    printOptions.showNote = e.target.checked;
+    openPrintModal();
+  });
+  document.getElementById('doPrintBtn').addEventListener('click', () => {
+    window.print();
+  });
+}
+
 function getBoxStr(meters) {
   const perBox = Number(state.settings?.metersPerBox ?? 310);
   return `${calcBoxes(meters, perBox)}box`;
@@ -155,6 +328,9 @@ function renderWorkTab(plan) {
         <div class="progress-bar-bg">
           <div class="progress-bar-fill" style="width:${summary.overallProgress}%"></div>
         </div>
+      </div>
+      <div style="margin-top:10px;">
+        <button id="openPrintBtn" class="btn btn-outline btn-full">🖨️ 쫄대 작업 일정표 출력 / PDF 저장</button>
       </div>
     </div>
 
@@ -519,6 +695,10 @@ function bindEvents() {
   });
 
   // Work tab
+  const openPrintBtn = document.getElementById('openPrintBtn');
+  if (openPrintBtn) {
+    openPrintBtn.addEventListener('click', openPrintModal);
+  }
   const quickAddBtn = document.getElementById('quickAddBtn');
   if (quickAddBtn) {
     quickAddBtn.addEventListener('click', () => {
