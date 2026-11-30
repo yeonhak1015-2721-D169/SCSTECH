@@ -121,83 +121,89 @@ function formatKorDate(iso) {
 
 function buildScheduleRows(plan) {
   const activeOrders = (state.orders || []).filter((o) => !o.shipped);
-  const shipDateMap = new Map();
-  for (const o of activeOrders) {
-    const label = formatKorDate(o.dueDate);
-    for (const l of o.lines || []) {
-      if (!shipDateMap.has(l.spec)) shipDateMap.set(l.spec, { qty: 0, dateLabel: label });
-      shipDateMap.get(l.spec).qty += Number(l.qty || 0);
+  const margin = Number(state.settings?.fabricMarginMm ?? 10);
+
+  // 품목별 사이클 단위 및 현재고 맵
+  const itemMap = new Map();
+  for (const r of plan.rows) {
+    itemMap.set(r.spec, { ...r });
+  }
+
+  // 1) 위쪽: 발주서 출하 물량 (전 품목 빠짐없이 포함, 현재고 확보분은 커팅 'o' 자동 표기)
+  const shipRows = [];
+  const sortedOrders = [...activeOrders].sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'));
+  const usedStockForShip = new Map();
+
+  for (const o of sortedOrders) {
+    const dateLabel = formatKorDate(o.dueDate);
+    const lines = [...(o.lines || [])].sort((a, b) => b.spec - a.spec);
+    for (const l of lines) {
+      const spec = Number(l.spec);
+      let rem = Number(l.qty || 0);
+      const info = itemMap.get(spec);
+      const unit = info?.cycleUnit || 1000;
+      const curStock = info?.currentStock || 0;
+      let alreadyUsed = usedStockForShip.get(spec) || 0;
+      let availStock = Math.max(0, curStock - alreadyUsed);
+
+      while (rem > 0) {
+        const chunk = Math.min(rem, unit);
+        const cutDone = availStock >= chunk;
+        if (availStock > 0) {
+          const take = Math.min(availStock, chunk);
+          availStock -= take;
+          alreadyUsed += take;
+          usedStockForShip.set(spec, alreadyUsed);
+        }
+        const m = Math.round(((spec + margin) * chunk / 1000) * 100) / 100;
+        shipRows.push({
+          spec,
+          qty: chunk,
+          due: dateLabel,
+          cut: cutDone ? 'o' : '',
+          note: printOptions.showNote ? `${formatM(m)}M (${getBoxStr(m)})` : '',
+        });
+        rem -= chunk;
+      }
     }
   }
 
-  const margin = Number(state.settings?.fabricMarginMm ?? 10);
-
+  // 2) 아래쪽: 재고 보충 사이클 물량 (전부 출하예정 '-')
+  const stockRows = [];
   if (printOptions.mode === 'cycle') {
-    const out = [];
     for (const c of plan.cycles) {
+      if (c.isUrgent) continue; // 출하 부족분은 이미 위쪽 출하 목록에 포함됨
       for (const t of c.tasks) {
-        const sInfo = shipDateMap.get(t.spec);
-        out.push({
+        stockRows.push({
           spec: t.spec,
           qty: t.qty,
-          due: sInfo ? sInfo.dateLabel : '-',
+          due: '-',
+          cut: '',
           note: printOptions.showNote ? `${formatM(t.fabricM)}M (${getBoxStr(t.fabricM)})` : '',
         });
       }
-      out.push({ blank: true });
+      stockRows.push({ blank: true });
     }
-    return out;
-  }
-
-  // ship_first: 출하예정 물량 먼저 (단위별로 쪼개서), 빈 줄, 나머지 재고보충 '-' 물량
-  const shipRows = [];
-  const stockRows = [];
-
-  for (const r of plan.rows) {
-    if (r.needProd <= 0) continue;
-    let rem = r.needProd;
-    const unit = r.cycleUnit || 1000;
-    const sInfo = shipDateMap.get(r.spec);
-    // 실제 출하를 위해 추가 생산이 필요한 분량(출하수량 - 현재고)과 재고보충분 구분
-    let shipNeed = sInfo ? Math.max(0, sInfo.qty - r.currentStock) : 0;
-
-    while (rem > 0) {
-      const chunk = Math.min(rem, unit);
-      const m = Math.round(((r.spec + margin) * chunk / 1000) * 100) / 100;
-      const note = printOptions.showNote ? `${formatM(m)}M (${getBoxStr(m)})` : '';
-      if (shipNeed > 0) {
-        const forShip = Math.min(chunk, shipNeed);
-        shipRows.push({
-          spec: r.spec,
-          qty: forShip,
-          due: sInfo.dateLabel,
-          note: printOptions.showNote ? `${formatM(((r.spec + margin) * forShip) / 1000)}M` : '',
-        });
-        shipNeed -= forShip;
-        if (chunk > forShip) {
-          stockRows.push({
-            spec: r.spec,
-            qty: chunk - forShip,
-            due: '-',
-            note: '',
-          });
-        }
-      } else {
+  } else {
+    // 1차 재고보충 -> 2차 재고보충 순 (단위별 깔끔하게 나열)
+    for (const c of plan.cycles) {
+      if (c.isUrgent) continue;
+      for (const t of c.tasks) {
         stockRows.push({
-          spec: r.spec,
-          qty: chunk,
+          spec: t.spec,
+          qty: t.qty,
           due: '-',
-          note,
+          cut: '',
+          note: printOptions.showNote ? `${formatM(t.fabricM)}M (${getBoxStr(t.fabricM)})` : '',
         });
       }
-      rem -= chunk;
     }
   }
 
   const result = [...shipRows];
   if (shipRows.length && stockRows.length) result.push({ blank: true });
   result.push(...stockRows);
-  result.push({ blank: true });
+  if (!result.length || !result[result.length - 1].blank) result.push({ blank: true });
   return result;
 }
 
@@ -221,7 +227,7 @@ function buildSheetHTML(plan) {
           .map((r) =>
             r.blank
               ? `<tr><td></td><td></td><td></td><td></td><td></td><td></td></tr>`
-              : `<tr><td>${r.spec}</td><td>${r.qty}</td><td>${r.due}</td><td></td><td></td><td>${r.note || ''}</td></tr>`
+              : `<tr><td>${r.spec}</td><td>${r.qty}</td><td>${r.due}</td><td>${r.cut || ''}</td><td></td><td>${r.note || ''}</td></tr>`
           )
           .join('')}
       </tbody>
