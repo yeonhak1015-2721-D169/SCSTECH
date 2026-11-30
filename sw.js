@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bandal-inv-v5';
+const CACHE_NAME = 'bandal-inv-v6';
 const ASSETS = [
   './',
   './index.html',
@@ -30,7 +30,7 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (url.origin !== location.origin) return;
   e.respondWith(
-    fetch(e.request)
+    fetch(e.request, { cache: 'no-store' })
       .then((res) => {
         const clone = res.clone();
         caches.open(CACHE_NAME).then((c) => c.put(e.request, clone));
