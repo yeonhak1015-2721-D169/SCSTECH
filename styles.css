@@ -163,6 +163,8 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: none;
   border-radius: 10px;
   padding: 9px 13px;

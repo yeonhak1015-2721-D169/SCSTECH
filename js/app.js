@@ -606,11 +606,13 @@ function renderWorkTab(plan) {
         <input id="quickQty" type="number" class="input input-sm" value="500" step="100" min="1" />
       </div>
       <div style="display:flex;gap:6px;margin-top:8px;">
-        <button class="btn btn-outline btn-sm quick-preset" data-qty="500">+500</button>
-        <button class="btn btn-outline btn-sm quick-preset" data-qty="1000">+1,000</button>
-        <button class="btn btn-outline btn-sm quick-preset" data-qty="1500">+1,500</button>
-        <button id="quickCutBtn" class="btn btn-primary btn-sm" style="flex:1;">✂️ 커팅만</button>
-        <button id="quickAddBtn" class="btn btn-green btn-sm" style="flex:1;">📦 포장완료</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="500" style="flex:1;">+500</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="1000" style="flex:1;">+1,000</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="1500" style="flex:1;">+1,500</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
+        <button id="quickCutBtn" class="btn btn-primary btn-sm">✂️ 커팅만 반영</button>
+        <button id="quickAddBtn" class="btn btn-green btn-sm">📦 포장 완료 반영</button>
       </div>
     </div>
   `;
@@ -649,12 +651,12 @@ function renderWorkTab(plan) {
                   ? `<span class="badge badge-blue" style="margin-left:4px;">✂️ ${partialCut.toLocaleString()}/${t.qty.toLocaleString()} (${(t.qty - partialCut).toLocaleString()} 남음)</span>`
                   : '';
                 return `
-              <div class="task-row">
-                <div class="task-left">
-                  <span class="task-spec">${t.spec}mm ${cutBadge}</span>
+              <div class="task-row" style="gap:8px;">
+                <div class="task-left" style="min-width:0;flex:1;">
+                  <span class="task-spec" style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;">${t.spec}mm ${cutBadge}</span>
                   <span class="task-meta">${t.qty.toLocaleString()}개 · 원단 ${formatM(t.fabricM)} M (${getBoxStr(t.fabricM)})</span>
                 </div>
-                <div class="task-right" style="display:flex;gap:4px;">
+                <div class="task-right" style="display:flex;gap:4px;flex-shrink:0;">
                   ${cutDone ? '' : `<button class="btn btn-outline btn-sm cut-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-done="${partialCut}" data-label="${c.label}" style="padding:5px 8px;">✂️ 커팅</button>`}
                   <button class="btn btn-green btn-sm complete-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-done="${cutDone ? t.qty : partialCut}" data-label="${c.label}" style="padding:5px 8px;">📦 포장</button>
                 </div>
