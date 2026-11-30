@@ -1,4 +1,4 @@
-import { computePlan, formatM } from './calc.js';
+import { computePlan, formatM, calcBoxes } from './calc.js';
 import { resizeImageToBase64, parseOrderImageWithGemini } from './gemini.js';
 import { loadState, saveState, loadSecrets, saveSecrets, pushToGist, pullFromGist, getDefaultState } from './storage.js';
 
@@ -103,6 +103,11 @@ function completeShipment(orderId) {
   showToast('출하 완료 처리 및 재고 차감됨');
 }
 
+function getBoxStr(meters) {
+  const perBox = Number(state.settings?.metersPerBox ?? 310);
+  return `${calcBoxes(meters, perBox)}box`;
+}
+
 function renderWorkTab(plan) {
   const { summary, cycles, rows } = plan;
   const activeOrders = (state.orders || []).filter((o) => !o.shipped);
@@ -138,8 +143,8 @@ function renderWorkTab(plan) {
         </div>
         <div class="kpi-box">
           <div class="kpi-label">남은 필요 원단</div>
-          <div class="kpi-val">${formatM(summary.totalFabricM)} M</div>
-          <div class="kpi-sub">여유 +${state.settings?.fabricMarginMm ?? 10}mm</div>
+          <div class="kpi-val">${formatM(summary.totalFabricM)} M (${getBoxStr(summary.totalFabricM)})</div>
+          <div class="kpi-sub">여유 +${state.settings?.fabricMarginMm ?? 10}mm · 1box=${state.settings?.metersPerBox ?? 310}M</div>
         </div>
       </div>
       <div class="progress-wrap">
@@ -184,7 +189,7 @@ function renderWorkTab(plan) {
         <div class="card">
           <div class="card-header">
             <h2 class="card-title">${c.label}</h2>
-            <span class="badge badge-blue">${c.totalQty.toLocaleString()}개 · ${formatM(c.totalFabricM)} M</span>
+            <span class="badge badge-blue">${c.totalQty.toLocaleString()}개 · ${formatM(c.totalFabricM)} M (${getBoxStr(c.totalFabricM)})</span>
           </div>
           <div>
             ${c.tasks
@@ -193,7 +198,7 @@ function renderWorkTab(plan) {
               <div class="task-row">
                 <div class="task-left">
                   <span class="task-spec">${t.spec}mm</span>
-                  <span class="task-meta">${t.qty.toLocaleString()}개 · 원단 ${formatM(t.fabricM)} M</span>
+                  <span class="task-meta">${t.qty.toLocaleString()}개 · 원단 ${formatM(t.fabricM)} M (${getBoxStr(t.fabricM)})</span>
                 </div>
                 <div class="task-right">
                   <button class="btn btn-green btn-sm complete-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-label="${c.label}">완료</button>
@@ -247,7 +252,7 @@ function renderStockTab(plan) {
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">📋 규격별 재고·필요 원단</h2>
-        <span class="badge badge-blue">총 ${formatM(summary.totalFabricM)} M</span>
+        <span class="badge badge-blue">총 ${formatM(summary.totalFabricM)} M (${getBoxStr(summary.totalFabricM)})</span>
       </div>
       ${
         rows.length
@@ -466,6 +471,10 @@ function renderSettingsTab() {
         <label class="form-label">원단 여유 치수 (mm)</label>
         <input id="marginInput" type="number" class="input" value="${state.settings?.fabricMarginMm ?? 10}" />
       </div>
+      <div class="form-group">
+        <label class="form-label">1박스당 원단 길이 (M)</label>
+        <input id="boxMetersInput" type="number" class="input" value="${state.settings?.metersPerBox ?? 310}" />
+      </div>
       <button id="saveSettingsBtn" class="btn btn-primary btn-full">설정 저장</button>
     </div>
 
@@ -661,6 +670,7 @@ function bindEvents() {
       secrets.geminiApiKey = document.getElementById('geminiKeyInput').value.trim();
       saveSecrets(secrets);
       state.settings.fabricMarginMm = Number(document.getElementById('marginInput').value || 10);
+      state.settings.metersPerBox = Number(document.getElementById('boxMetersInput').value || 310);
       commit();
       showToast('설정이 저장되었어요');
     });

@@ -12,6 +12,12 @@ export function formatM(val) {
   return Number.isInteger(rounded) ? rounded.toLocaleString('ko-KR') : rounded.toLocaleString('ko-KR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 }
 
+export function calcBoxes(meters, metersPerBox = 310) {
+  if (!meters || meters <= 0) return 0;
+  const perBox = Math.max(1, Number(metersPerBox || 310));
+  return Math.ceil(meters / perBox);
+}
+
 /**
  * 전체 품목에 대해 현재고, 출하예정, 목표재고를 바탕으로
  * 필요 생산 수량 및 1~N차 사이클 작업 목록 계산

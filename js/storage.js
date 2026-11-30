@@ -13,6 +13,7 @@ export function getDefaultState() {
     settings: {
       fabricMarginMm: 10,
       defaultCycleUnit: 1000,
+      metersPerBox: 310,
     },
     items: [],
     orders: [],
