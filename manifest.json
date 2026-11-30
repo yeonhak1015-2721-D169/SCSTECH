@@ -1,0 +1,18 @@
+{
+  "name": "반달박킹 재고·생산관리",
+  "short_name": "재고관리",
+  "description": "발주서 사진 인식, 일일 생산 실적 반영, 필요 원단 M수 자동 계산",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f5f7fa",
+  "theme_color": "#1e3a5f",
+  "icons": [
+    {
+      "src": "icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

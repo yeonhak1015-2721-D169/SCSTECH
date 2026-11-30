@@ -1,0 +1,779 @@
+import { computePlan, formatM } from './calc.js';
+import { resizeImageToBase64, parseOrderImageWithGemini } from './gemini.js';
+import { loadState, saveState, loadSecrets, saveSecrets, pushToGist, pullFromGist, getDefaultState } from './storage.js';
+
+let state = loadState();
+let secrets = loadSecrets();
+let currentTab = 'work';
+let scanResult = null;
+let scanPreview = '';
+let scanLoading = false;
+
+const mainEl = document.getElementById('mainContent');
+const toastEl = document.getElementById('toast');
+const updatedBadgeEl = document.getElementById('lastUpdatedBadge');
+
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  setTimeout(() => toastEl.classList.remove('show'), 2400);
+}
+
+function updateBadge() {
+  if (!state.updatedAt) return;
+  const d = new Date(state.updatedAt);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  updatedBadgeEl.textContent = `최근 반영 ${hh}:${mm}`;
+}
+
+function commit() {
+  saveState(state);
+  updateBadge();
+  render();
+}
+
+function addProduction(spec, qty, note = '작업 완료') {
+  const numSpec = Number(spec);
+  const numQty = Number(qty);
+  if (!numSpec || numQty <= 0) return;
+
+  const item = state.items.find((i) => Number(i.spec) === numSpec);
+  if (!item) return;
+
+  item.currentStock = Number(item.currentStock || 0) + numQty;
+  state.logs.unshift({
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    type: 'produce',
+    spec: numSpec,
+    qty: numQty,
+    note,
+    at: new Date().toISOString(),
+  });
+  if (state.logs.length > 100) state.logs = state.logs.slice(0, 100);
+  commit();
+  showToast(`${numSpec}mm +${numQty.toLocaleString()}개 반영됨`);
+}
+
+function undoLog(logId) {
+  const idx = state.logs.findIndex((l) => l.id === logId);
+  if (idx === -1) return;
+  const log = state.logs[idx];
+  if (log.type === 'produce') {
+    const item = state.items.find((i) => Number(i.spec) === Number(log.spec));
+    if (item) {
+      item.currentStock = Math.max(0, Number(item.currentStock || 0) - Number(log.qty));
+    }
+  } else if (log.type === 'ship') {
+    const order = state.orders.find((o) => o.id === log.orderId);
+    if (order) order.shipped = false;
+    for (const line of log.lines || []) {
+      const item = state.items.find((i) => Number(i.spec) === Number(line.spec));
+      if (item) item.currentStock = Number(item.currentStock || 0) + Number(line.qty);
+    }
+  }
+  state.logs.splice(idx, 1);
+  commit();
+  showToast('방금 기록을 되돌렸어요');
+}
+
+function completeShipment(orderId) {
+  const order = state.orders.find((o) => o.id === orderId);
+  if (!order || order.shipped) return;
+  if (!confirm(`${order.dueDate || '출하 예정'} 물량(${order.lines.reduce((s, l) => s + l.qty, 0).toLocaleString()}개)을 출하 완료 처리할까요? 현재고에서 차감됩니다.`)) {
+    return;
+  }
+  for (const line of order.lines) {
+    const item = state.items.find((i) => Number(i.spec) === Number(line.spec));
+    if (item) {
+      item.currentStock = Math.max(0, Number(item.currentStock || 0) - Number(line.qty));
+    }
+  }
+  order.shipped = true;
+  order.shippedAt = new Date().toISOString();
+  state.logs.unshift({
+    id: `log_${Date.now()}`,
+    type: 'ship',
+    orderId: order.id,
+    lines: order.lines,
+    note: `${order.dueDate || '출하'} 출하 완료`,
+    at: new Date().toISOString(),
+  });
+  commit();
+  showToast('출하 완료 처리 및 재고 차감됨');
+}
+
+function renderWorkTab(plan) {
+  const { summary, cycles, rows } = plan;
+  const activeOrders = (state.orders || []).filter((o) => !o.shipped);
+  const nextOrder = [...activeOrders].sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999'))[0];
+
+  if (!state.items.length) {
+    return `
+      <div class="card empty-state">
+        <p style="font-size:15px;font-weight:700;color:var(--text);margin:0 0 8px;">등록된 품목이 아직 없어요</p>
+        <p style="margin:0 0 14px;">[설정] 탭에서 초기 데이터를 불러오거나, [재고·원단] 탭에서 규격을 추가해 주세요.</p>
+        <button class="btn btn-primary" data-goto="settings">설정에서 데이터 불러오기</button>
+      </div>
+    `;
+  }
+
+  let html = `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">📊 전체 생산 현황</h2>
+        ${
+          nextOrder
+            ? `<span class="badge ${summary.allShipReady ? 'badge-green' : 'badge-orange'}">
+                ${nextOrder.dueDate || '출하'} ${summary.allShipReady ? '출하 가능' : '생산 중'}
+               </span>`
+            : `<span class="badge badge-blue">출하 대기 없음</span>`
+        }
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-box">
+          <div class="kpi-label">잔여 추가 생산</div>
+          <div class="kpi-val">${summary.totalNeedProd.toLocaleString()}개</div>
+          <div class="kpi-sub">현재고 ${summary.totalCurrent.toLocaleString()}개</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">남은 필요 원단</div>
+          <div class="kpi-val">${formatM(summary.totalFabricM)} M</div>
+          <div class="kpi-sub">여유 +${state.settings?.fabricMarginMm ?? 10}mm</div>
+        </div>
+      </div>
+      <div class="progress-wrap">
+        <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+          <span style="color:var(--muted);">전체 진행률 (재고+출하 기준)</span>
+          <strong>${summary.overallProgress}%</strong>
+        </div>
+        <div class="progress-bar-bg">
+          <div class="progress-bar-fill" style="width:${summary.overallProgress}%"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">✏️ 오늘 작업 실적 입력</h2>
+      </div>
+      <div class="quick-input-grid">
+        <select id="quickSpec" class="input">
+          ${rows.map((r) => `<option value="${r.spec}">${r.spec}mm (현재 ${r.currentStock.toLocaleString()} / 목표 ${r.targetStock.toLocaleString()})</option>`).join('')}
+        </select>
+        <input id="quickQty" type="number" class="input input-sm" value="500" step="100" min="1" />
+        <button id="quickAddBtn" class="btn btn-accent">반영</button>
+      </div>
+      <div style="display:flex;gap:6px;margin-top:8px;">
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="500">+500개</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="1000">+1,000개</button>
+        <button class="btn btn-outline btn-sm quick-preset" data-qty="1500">+1,500개</button>
+      </div>
+    </div>
+  `;
+
+  if (!cycles.length) {
+    html += `
+      <div class="card empty-state">
+        <p style="font-size:15px;font-weight:700;color:var(--green);margin:0;">🎉 목표 재고와 출하 물량이 모두 확보되었어요!</p>
+      </div>
+    `;
+  } else {
+    for (const c of cycles) {
+      html += `
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">${c.label}</h2>
+            <span class="badge badge-blue">${c.totalQty.toLocaleString()}개 · ${formatM(c.totalFabricM)} M</span>
+          </div>
+          <div>
+            ${c.tasks
+              .map(
+                (t) => `
+              <div class="task-row">
+                <div class="task-left">
+                  <span class="task-spec">${t.spec}mm</span>
+                  <span class="task-meta">${t.qty.toLocaleString()}개 · 원단 ${formatM(t.fabricM)} M</span>
+                </div>
+                <div class="task-right">
+                  <button class="btn btn-green btn-sm complete-task-btn" data-spec="${t.spec}" data-qty="${t.qty}" data-label="${c.label}">완료</button>
+                </div>
+              </div>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  if (state.logs.length) {
+    html += `
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">🕒 최근 작업 기록</h2>
+        </div>
+        <div>
+          ${state.logs
+            .slice(0, 8)
+            .map((l) => {
+              const dt = new Date(l.at);
+              const tStr = `${dt.getMonth() + 1}/${dt.getDate()} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+              const desc =
+                l.type === 'produce'
+                  ? `${l.spec}mm +${Number(l.qty).toLocaleString()}개 (${l.note || '생산'})`
+                  : l.note || '출하 완료';
+              return `
+                <div class="task-row">
+                  <div class="task-left">
+                    <span style="font-size:13px;font-weight:600;">${desc}</span>
+                    <span class="task-meta">${tStr}</span>
+                  </div>
+                  <button class="btn btn-outline btn-sm undo-log-btn" data-id="${l.id}">되돌리기</button>
+                </div>`;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  return html;
+}
+
+function renderStockTab(plan) {
+  const { rows, summary } = plan;
+  return `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">📋 규격별 재고·필요 원단</h2>
+        <span class="badge badge-blue">총 ${formatM(summary.totalFabricM)} M</span>
+      </div>
+      ${
+        rows.length
+          ? `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>규격</th>
+                <th>현재고</th>
+                <th>출하</th>
+                <th>목표</th>
+                <th>생산필요</th>
+                <th>원단(M)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map(
+                  (r) => `
+                <tr>
+                  <td>${r.spec}</td>
+                  <td>
+                    <input type="number" class="input input-sm stock-edit-input" data-spec="${r.spec}" value="${r.currentStock}" min="0" step="100" style="width:68px;padding:4px 6px;" />
+                  </td>
+                  <td>${r.shipQty ? r.shipQty.toLocaleString() : '-'}</td>
+                  <td>${r.targetStock.toLocaleString()}</td>
+                  <td style="font-weight:700;color:${r.needProd > 0 ? 'var(--accent)' : 'var(--green)'};">${r.needProd.toLocaleString()}</td>
+                  <td>${formatM(r.fabricM)}</td>
+                </tr>`
+                )
+                .join('')}
+              <tr style="font-weight:800;background:#f8fafc;">
+                <td>합계</td>
+                <td>${summary.totalCurrent.toLocaleString()}</td>
+                <td>${summary.totalShip.toLocaleString()}</td>
+                <td>${summary.totalTarget.toLocaleString()}</td>
+                <td>${summary.totalNeedProd.toLocaleString()}</td>
+                <td>${formatM(summary.totalFabricM)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="font-size:11px;color:var(--muted);margin:8px 0 0;">* 현재고 숫자를 직접 고치면 자동으로 반영·저장됩니다.</p>
+      `
+          : `<div class="empty-state">등록된 규격이 없습니다.</div>`
+      }
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">➕ 규격 추가 / 기준 수정</h2>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-group">
+          <label class="form-label">규격 (mm)</label>
+          <input id="itemSpec" type="number" class="input" placeholder="예: 1200" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">현재고 (개)</label>
+          <input id="itemCur" type="number" class="input" value="0" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">목표재고 (개)</label>
+          <input id="itemTarget" type="number" class="input" value="2000" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">사이클 단위 (개)</label>
+          <input id="itemUnit" type="number" class="input" value="1000" />
+        </div>
+      </div>
+      <button id="saveItemBtn" class="btn btn-primary btn-full">규격 저장 / 업데이트</button>
+    </div>
+  `;
+}
+
+function renderOrdersTab() {
+  const activeOrders = (state.orders || []).filter((o) => !o.shipped);
+  const doneOrders = (state.orders || []).filter((o) => o.shipped);
+
+  return `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">📷 발주서 사진 자동 인식</h2>
+        <span class="badge badge-blue">Gemini AI</span>
+      </div>
+      <label class="upload-zone" for="orderImageInput">
+        <input id="orderImageInput" type="file" accept="image/*" />
+        <div style="font-size:14px;font-weight:700;color:var(--primary);margin-bottom:4px;">
+          ${scanLoading ? '⏳ 발주서 읽는 중...' : '📸 발주서 사진 선택 또는 촬영'}
+        </div>
+        <div style="font-size:12px;color:var(--muted);">
+          규격·수량·입고일을 자동으로 읽어 추가생산과 원단 M수를 계산합니다
+        </div>
+      </label>
+      ${scanPreview ? `<div style="text-align:center;"><img src="${scanPreview}" class="preview-img" alt="발주서 미리보기" /></div>` : ''}
+      ${
+        scanResult
+          ? `
+        <div style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+            <div class="form-group" style="margin:0;">
+              <label class="form-label">발주번호</label>
+              <input id="scanOrderNo" class="input" value="${scanResult.orderNo || ''}" placeholder="예: DS26-ST1105" />
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label">출하(입고) 예정일</label>
+              <input id="scanDueDate" type="date" class="input" value="${scanResult.dueDate || ''}" />
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>규격 (mm)</th>
+                  <th>수량 (개)</th>
+                  <th>삭제</th>
+                </tr>
+              </thead>
+              <tbody id="scanLinesBody">
+                ${scanResult.lines
+                  .map(
+                    (l, i) => `
+                  <tr>
+                    <td><input type="number" class="input input-sm scan-spec" data-idx="${i}" value="${l.spec}" /></td>
+                    <td><input type="number" class="input input-sm scan-qty" data-idx="${i}" value="${l.qty}" /></td>
+                    <td><button class="btn btn-outline btn-sm remove-scan-line" data-idx="${i}">✕</button></td>
+                  </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <button id="cancelScanBtn" class="btn btn-outline" style="flex:1;">취소</button>
+            <button id="applyScanBtn" class="btn btn-green" style="flex:2;">출하 목록에 반영하기</button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">🚚 출하 예정 목록</h2>
+        <span class="badge badge-orange">${activeOrders.length}건 대기</span>
+      </div>
+      ${
+        activeOrders.length
+          ? activeOrders
+              .map((o) => {
+                const totalQ = (o.lines || []).reduce((s, l) => s + Number(l.qty || 0), 0);
+                return `
+                  <div style="border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                      <div>
+                        <strong style="font-size:14px;">${o.dueDate || '출하일 미정'}</strong>
+                        ${o.orderNo ? `<span style="font-size:12px;color:var(--muted);margin-left:6px;">(${o.orderNo})</span>` : ''}
+                      </div>
+                      <span class="badge badge-blue">총 ${totalQ.toLocaleString()}개</span>
+                    </div>
+                    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5;">
+                      ${(o.lines || []).map((l) => `${l.spec}mm: ${Number(l.qty).toLocaleString()}개`).join(' · ')}
+                    </div>
+                    <div style="display:flex;gap:8px;">
+                      <button class="btn btn-green btn-sm ship-order-btn" data-id="${o.id}" style="flex:1;">출하 완료 (재고 차감)</button>
+                      <button class="btn btn-outline btn-sm delete-order-btn" data-id="${o.id}">삭제</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')
+          : `<div class="empty-state">대기 중인 출하 발주가 없습니다.</div>`
+      }
+    </div>
+
+    ${
+      doneOrders.length
+        ? `
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">✅ 완료된 출하</h2>
+        </div>
+        ${doneOrders
+          .slice(0, 5)
+          .map(
+            (o) => `
+          <div class="task-row">
+            <div class="task-left">
+              <span style="font-size:13px;font-weight:700;">${o.dueDate || '출하 완료'} ${o.orderNo ? `(${o.orderNo})` : ''}</span>
+              <span class="task-meta">총 ${(o.lines || []).reduce((s, l) => s + Number(l.qty || 0), 0).toLocaleString()}개</span>
+            </div>
+            <span class="badge badge-green">완료</span>
+          </div>`
+          )
+          .join('')}
+      </div>
+    `
+        : ''
+    }
+  `;
+}
+
+function renderSettingsTab() {
+  return `
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">🔑 발주서 사진 인식 (Gemini API)</h2>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Gemini API Key (내레이션 스튜디오 키와 동일)</label>
+        <input id="geminiKeyInput" type="password" class="input" value="${secrets.geminiApiKey || ''}" placeholder="AIza..." />
+      </div>
+      <div class="form-group">
+        <label class="form-label">원단 여유 치수 (mm)</label>
+        <input id="marginInput" type="number" class="input" value="${state.settings?.fabricMarginMm ?? 10}" />
+      </div>
+      <button id="saveSettingsBtn" class="btn btn-primary btn-full">설정 저장</button>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">☁️ 비공개 GitHub Gist 동기화 (선택)</h2>
+      </div>
+      <div class="form-group">
+        <label class="form-label">GitHub Personal Access Token (gist 권한)</label>
+        <input id="ghTokenInput" type="password" class="input" value="${secrets.githubToken || ''}" placeholder="ghp_..." />
+      </div>
+      <div class="form-group">
+        <label class="form-label">Gist ID (비워두면 자동 검색)</label>
+        <input id="gistIdInput" class="input" value="${secrets.gistId || ''}" placeholder="자동 생성됨" />
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button id="gistPullBtn" class="btn btn-outline" style="flex:1;">불러오기</button>
+        <button id="gistPushBtn" class="btn btn-accent" style="flex:1;">클라우드 저장</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">💾 데이터 백업 / 초기 세팅 불러오기</h2>
+      </div>
+      <div style="display:flex;gap:8px;margin-bottom:10px;">
+        <button id="copyJsonBtn" class="btn btn-outline" style="flex:1;">현재 데이터 복사</button>
+        <button id="resetDataBtn" class="btn btn-red" style="flex:1;">초기화</button>
+      </div>
+      <div class="form-group">
+        <label class="form-label">JSON 데이터 붙여넣기 (초기 세팅 / 복원)</label>
+        <textarea id="importJsonArea" rows="4" class="input" placeholder='{"items":[...], "orders":[...]}'></textarea>
+      </div>
+      <button id="importJsonBtn" class="btn btn-primary btn-full">붙여넣은 JSON 불러오기</button>
+    </div>
+  `;
+}
+
+function bindEvents() {
+  document.querySelectorAll('[data-goto]').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.goto));
+  });
+
+  // Work tab
+  const quickAddBtn = document.getElementById('quickAddBtn');
+  if (quickAddBtn) {
+    quickAddBtn.addEventListener('click', () => {
+      const spec = document.getElementById('quickSpec').value;
+      const qty = Number(document.getElementById('quickQty').value);
+      addProduction(spec, qty, '일일 실적 입력');
+    });
+  }
+  document.querySelectorAll('.quick-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const el = document.getElementById('quickQty');
+      if (el) el.value = btn.dataset.qty;
+    });
+  });
+  document.querySelectorAll('.complete-task-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      addProduction(btn.dataset.spec, btn.dataset.qty, btn.dataset.label);
+    });
+  });
+  document.querySelectorAll('.undo-log-btn').forEach((btn) => {
+    btn.addEventListener('click', () => undoLog(btn.dataset.id));
+  });
+
+  // Stock tab
+  document.querySelectorAll('.stock-edit-input').forEach((inp) => {
+    inp.addEventListener('change', () => {
+      const spec = Number(inp.dataset.spec);
+      const val = Math.max(0, Number(inp.value || 0));
+      const item = state.items.find((i) => Number(i.spec) === spec);
+      if (item) {
+        item.currentStock = val;
+        commit();
+        showToast(`${spec}mm 현재고 ${val.toLocaleString()}개로 수정됨`);
+      }
+    });
+  });
+
+  const saveItemBtn = document.getElementById('saveItemBtn');
+  if (saveItemBtn) {
+    saveItemBtn.addEventListener('click', () => {
+      const spec = Number(document.getElementById('itemSpec').value);
+      const cur = Math.max(0, Number(document.getElementById('itemCur').value || 0));
+      const target = Math.max(0, Number(document.getElementById('itemTarget').value || 0));
+      const unit = Math.max(1, Number(document.getElementById('itemUnit').value || 1000));
+      if (!spec) return showToast('규격(mm)을 입력해 주세요');
+
+      const existing = state.items.find((i) => Number(i.spec) === spec);
+      if (existing) {
+        existing.currentStock = cur;
+        existing.targetStock = target;
+        existing.cycleUnit = unit;
+      } else {
+        state.items.push({ spec, currentStock: cur, targetStock: target, cycleUnit: unit });
+      }
+      commit();
+      showToast(`${spec}mm 저장됨`);
+    });
+  }
+
+  // Orders tab
+  const orderImageInput = document.getElementById('orderImageInput');
+  if (orderImageInput) {
+    orderImageInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        scanLoading = true;
+        render();
+        const { base64, mimeType, previewUrl } = await resizeImageToBase64(file);
+        scanPreview = previewUrl;
+        scanResult = await parseOrderImageWithGemini(secrets.geminiApiKey, base64, mimeType);
+        showToast(`발주서 인식 완료 (${scanResult.lines.length}개 품목)`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        scanLoading = false;
+        render();
+      }
+    });
+  }
+
+  document.querySelectorAll('.remove-scan-line').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.idx);
+      scanResult.lines.splice(idx, 1);
+      render();
+    });
+  });
+
+  const cancelScanBtn = document.getElementById('cancelScanBtn');
+  if (cancelScanBtn) {
+    cancelScanBtn.addEventListener('click', () => {
+      scanResult = null;
+      scanPreview = '';
+      render();
+    });
+  }
+
+  const applyScanBtn = document.getElementById('applyScanBtn');
+  if (applyScanBtn) {
+    applyScanBtn.addEventListener('click', () => {
+      const orderNo = document.getElementById('scanOrderNo').value.trim();
+      const dueDate = document.getElementById('scanDueDate').value;
+      const specInputs = [...document.querySelectorAll('.scan-spec')];
+      const qtyInputs = [...document.querySelectorAll('.scan-qty')];
+      const lines = [];
+      for (let i = 0; i < specInputs.length; i++) {
+        const spec = Number(specInputs[i].value);
+        const qty = Number(qtyInputs[i].value);
+        if (spec > 0 && qty > 0) {
+          lines.push({ spec, qty });
+          if (!state.items.some((it) => Number(it.spec) === spec)) {
+            state.items.push({ spec, currentStock: 0, targetStock: 2000, cycleUnit: 1000 });
+          }
+        }
+      }
+      if (!lines.length) return showToast('반영할 수량이 없습니다');
+      state.orders.unshift({
+        id: `ord_${Date.now()}`,
+        orderNo,
+        dueDate,
+        shipped: false,
+        lines,
+        createdAt: new Date().toISOString(),
+      });
+      scanResult = null;
+      scanPreview = '';
+      commit();
+      showToast('발주 출하 목록에 반영되었어요!');
+    });
+  }
+
+  document.querySelectorAll('.ship-order-btn').forEach((btn) => {
+    btn.addEventListener('click', () => completeShipment(btn.dataset.id));
+  });
+  document.querySelectorAll('.delete-order-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!confirm('이 출하 예정을 삭제할까요?')) return;
+      state.orders = state.orders.filter((o) => o.id !== btn.dataset.id);
+      commit();
+      showToast('삭제되었어요');
+    });
+  });
+
+  // Settings tab
+  const saveSettingsBtn = document.getElementById('saveSettingsBtn');
+  if (saveSettingsBtn) {
+    saveSettingsBtn.addEventListener('click', () => {
+      secrets.geminiApiKey = document.getElementById('geminiKeyInput').value.trim();
+      saveSecrets(secrets);
+      state.settings.fabricMarginMm = Number(document.getElementById('marginInput').value || 10);
+      commit();
+      showToast('설정이 저장되었어요');
+    });
+  }
+
+  const gistPushBtn = document.getElementById('gistPushBtn');
+  if (gistPushBtn) {
+    gistPushBtn.addEventListener('click', async () => {
+      try {
+        secrets.githubToken = document.getElementById('ghTokenInput').value.trim();
+        secrets.gistId = document.getElementById('gistIdInput').value.trim();
+        saveSecrets(secrets);
+        const id = await pushToGist(state, secrets);
+        secrets.gistId = id;
+        saveSecrets(secrets);
+        render();
+        showToast('비공개 Gist에 저장되었어요!');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  const gistPullBtn = document.getElementById('gistPullBtn');
+  if (gistPullBtn) {
+    gistPullBtn.addEventListener('click', async () => {
+      try {
+        secrets.githubToken = document.getElementById('ghTokenInput').value.trim();
+        secrets.gistId = document.getElementById('gistIdInput').value.trim();
+        saveSecrets(secrets);
+        const res = await pullFromGist(secrets);
+        state = res.state;
+        secrets.gistId = res.gistId;
+        saveSecrets(secrets);
+        commit();
+        showToast('클라우드에서 불러왔어요!');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  const copyJsonBtn = document.getElementById('copyJsonBtn');
+  if (copyJsonBtn) {
+    copyJsonBtn.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(JSON.stringify(state, null, 2));
+      showToast('JSON이 클립보드에 복사되었어요');
+    });
+  }
+
+  const importJsonBtn = document.getElementById('importJsonBtn');
+  if (importJsonBtn) {
+    importJsonBtn.addEventListener('click', () => {
+      try {
+        const parsed = JSON.parse(document.getElementById('importJsonArea').value);
+        state = { ...getDefaultState(), ...parsed };
+        commit();
+        showToast('데이터를 불러왔어요!');
+      } catch {
+        showToast('올바른 JSON 형식이 아니에요');
+      }
+    });
+  }
+
+  const resetDataBtn = document.getElementById('resetDataBtn');
+  if (resetDataBtn) {
+    resetDataBtn.addEventListener('click', () => {
+      if (!confirm('모든 재고와 발주 데이터를 초기화할까요?')) return;
+      state = getDefaultState();
+      commit();
+      showToast('초기화되었어요');
+    });
+  }
+}
+
+function render() {
+  const plan = computePlan(state);
+  if (currentTab === 'work') mainEl.innerHTML = renderWorkTab(plan);
+  else if (currentTab === 'stock') mainEl.innerHTML = renderStockTab(plan);
+  else if (currentTab === 'orders') mainEl.innerHTML = renderOrdersTab();
+  else if (currentTab === 'settings') mainEl.innerHTML = renderSettingsTab();
+  bindEvents();
+}
+
+function switchTab(tab) {
+  currentTab = tab;
+  document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  render();
+}
+
+document.querySelectorAll('.nav-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+document.getElementById('quickSyncBtn').addEventListener('click', async () => {
+  if (!secrets.githubToken) {
+    switchTab('settings');
+    showToast('설정에서 GitHub 토큰을 입력하면 동기화돼요');
+    return;
+  }
+  try {
+    const id = await pushToGist(state, secrets);
+    secrets.gistId = id;
+    saveSecrets(secrets);
+    showToast('클라우드 동기화 완료!');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+
+updateBadge();
+render();
