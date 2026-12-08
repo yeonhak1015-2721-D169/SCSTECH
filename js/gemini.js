@@ -2,7 +2,7 @@
  * 발주서 이미지 -> Gemini Vision API 연동
  */
 
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'];
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash'];
 
 export function resizeImageToBase64(file, maxDim = 1600, quality = 0.88) {
   return new Promise((resolve, reject) => {
