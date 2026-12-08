@@ -2,7 +2,7 @@
  * 발주서 이미지 -> Gemini Vision API 연동
  */
 
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'];
 
 export function resizeImageToBase64(file, maxDim = 1600, quality = 0.88) {
   return new Promise((resolve, reject) => {
@@ -108,6 +108,10 @@ export async function parseOrderImageWithGemini(apiKey, base64, mimeType) {
       const lines = [...merged.entries()]
         .map(([spec, qty]) => ({ spec, qty }))
         .sort((a, b) => b.spec - a.spec);
+
+      if (!lines.length) {
+        throw new Error('발주서에서 수량이 있는 품목(규격·수량)을 찾지 못했어요. 글자가 더 선명하게 보이도록 가까이 찍어 올려 주세요.');
+      }
 
       return {
         orderNo: parsed.orderNo || '',

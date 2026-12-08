@@ -8,6 +8,7 @@ let currentTab = 'work';
 let scanResult = null;
 let scanPreview = '';
 let scanLoading = false;
+let scanError = '';
 
 const mainEl = document.getElementById('mainContent');
 const toastEl = document.getElementById('toast');
@@ -809,6 +810,20 @@ function renderOrdersTab() {
       </label>
       ${scanPreview ? `<div style="text-align:center;"><img src="${scanPreview}" class="preview-img" alt="발주서 미리보기" /></div>` : ''}
       ${
+        scanError
+          ? `
+        <div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--red-bg);color:var(--red);font-size:13px;line-height:1.45;">
+          <div style="font-weight:700;margin-bottom:4px;">⚠️ 발주서 인식에 실패했어요</div>
+          <div>${scanError}</div>
+          ${
+            scanError.includes('API 키')
+              ? `<button id="goSettingsForKeyBtn" class="btn btn-outline btn-sm" style="margin-top:8px;background:#fff;">⚙️ 설정에서 API 키 입력하기</button>`
+              : ''
+          }
+        </div>`
+          : ''
+      }
+      ${
         scanResult
           ? `
         <div style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px;">
@@ -1091,17 +1106,30 @@ function bindEvents() {
       if (!file) return;
       try {
         scanLoading = true;
+        scanError = '';
+        scanResult = null;
         render();
         const { base64, mimeType, previewUrl } = await resizeImageToBase64(file);
         scanPreview = previewUrl;
+        render();
         scanResult = await parseOrderImageWithGemini(secrets.geminiApiKey, base64, mimeType);
         showToast(`발주서 인식 완료 (${scanResult.lines.length}개 품목)`);
       } catch (err) {
-        showToast(err.message);
+        scanError = err.message || '알 수 없는 오류가 발생했습니다.';
+        showToast(scanError);
       } finally {
         scanLoading = false;
+        e.target.value = '';
         render();
       }
+    });
+  }
+
+  const goSettingsForKeyBtn = document.getElementById('goSettingsForKeyBtn');
+  if (goSettingsForKeyBtn) {
+    goSettingsForKeyBtn.addEventListener('click', () => {
+      currentTab = 'settings';
+      render();
     });
   }
 
@@ -1118,6 +1146,7 @@ function bindEvents() {
     cancelScanBtn.addEventListener('click', () => {
       scanResult = null;
       scanPreview = '';
+      scanError = '';
       render();
     });
   }
